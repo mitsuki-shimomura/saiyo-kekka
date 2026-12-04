@@ -66,10 +66,22 @@
 (function () {
   'use strict';
 
-  var KIND_LABEL = { interview: '面接結果', join: '入社結果' };
-  var RESULTS = { interview: ['内定', '不採用'], join: ['入社', '入社辞退'] };
+  // 入力の種類。hold は「保留にした人を、内定・不採用に確定する」
+  var KINDS = ['interview', 'hold', 'join'];
+  var KIND_LABEL = { interview: '面接結果', hold: '保留の確定', join: '入社結果' };
+  var KIND_COUNT = { interview: '未入力', hold: '保留中', join: '未入力' };
+  var KIND_ASK = {
+    interview: 'どの人の|面接結果を|入力しますか？',
+    hold: 'どの人の|保留を|確定しますか？',
+    join: 'どの人の|入社結果を|入力しますか？'
+  };
+  var KIND_EMPTY = {
+    interview: '面接結果が未入力の人はいません。',
+    hold: '保留中の人はいません。',
+    join: '入社結果が未入力の人はいません。（内定の人だけがここに出ます）'
+  };
+  var RESULTS = { interview: ['内定', '不採用', '保留'], hold: ['内定', '不採用'], join: ['入社', '入社辞退'] };
   var PASS_KEY = 'saiyo_pass';
-  var WHO_KEY = 'saiyo_who';
 
   var app = document.getElementById('app');
   var data = null;
@@ -77,9 +89,9 @@
   var pass = load(PASS_KEY);
   var screen = '';      // いま出している画面（読み込みが終わったときに、出し直すかを決める）
   var loadedAt = 0;     // 一覧を最後に受け取った時刻
+  var needReload = false; // 送信がうまくいかなかったあと、手元の一覧が古いおそれがあるあいだ true
   var loadSeq = 0;      // 読み込みの通し番号（古い返事を使わないため）
   var STALE_MS = 5 * 60 * 1000;
-  var WHO_MAX = 20;
 
   // ---- 端末への控え（使えない端末では、その場かぎりで動く） ----
   function load(key) {
@@ -186,11 +198,6 @@
   }
 
   // ---- 画面 ----
-  function showLoading(text) {
-    clear();
-    app.appendChild(el('p', 'note center', text || '読み込んでいます…'));
-  }
-
   function showMessage(title, message) {
     clear();
     header('', title);
@@ -232,21 +239,9 @@
     }
   }
 
-  // 名前を比べるときの形（空白のちがいを無視する）
-  function nameKey(name) { return String(name).replace(/[\s\u3000]+/g, ''); }
-  function findStaff(who) {
-    var key = nameKey(who);
-    for (var i = 0; i < data.staff.length; i++) {
-      if (data.staff[i] === who || nameKey(data.staff[i]) === key) return data.staff[i];
-    }
-    return '';
-  }
-  function recentFor(facility) {
-    var list = data.recent || [];
-    for (var i = 0; i < list.length; i++) {
-      if (list[i] && list[i][0] === facility && Array.isArray(list[i][1])) return list[i][1];
-    }
-    return [];
+  // この合言葉で出す入力の種類。入社結果は、全体の合言葉のときだけ
+  function kindsShown() {
+    return KINDS.filter(function (kind) { return kind !== 'join' || (data && data.all === true); });
   }
 
   // 一覧を取りにいく。待つあいだも「どちらを入力しますか？」を先に出しておく
@@ -259,11 +254,11 @@
       if (seq !== loadSeq) return;
       if (!res || !res.ok) { handleNg(res || {}); return; }
       save(PASS_KEY, pass);
-      if (!Array.isArray(res.interview)) res.interview = [];
-      if (!Array.isArray(res.join)) res.join = [];
-      if (!Array.isArray(res.staff)) res.staff = [];
-      if (!Array.isArray(res.recent)) res.recent = [];
+      KINDS.forEach(function (kind) { if (!Array.isArray(res[kind])) res[kind] = []; });
+      res.all = res.all === true;
+      res.label = (typeof res.label === 'string') ? res.label : '';
       data = res;
+      needReload = false;
       loadedAt = Date.now();
       if (screen === 'kind') showKind();
     }).catch(function (e) {
@@ -273,36 +268,35 @@
   }
 
   // 送信できた分を、手元の一覧にも反映する（一覧を取り直す待ち時間をなくすため）
-  // who は受け口が実際に書いた名前。joinOpen は、その人が入社結果の入力対象になったか（受け口の判定）
-  function applySent(sent, who, joinOpen) {
+  // joinOpen は、その人が入社結果の入力対象になったか（受け口の判定）
+  function applySent(sent, joinOpen) {
     if (!data) return;
-    data[sent.kind] = data[sent.kind].filter(function (p) { return p.id !== sent.person.id; });
-    if (joinOpen && !data.join.some(function (p) { return p.id === sent.person.id; })) data.join.push(sent.person);
-    // 入力者の一覧を、受け口が書いた名前に合わせる（空白だけがちがう古い表記は置きかえる）
-    if (data.staff.indexOf(who) === -1) {
-      var key = nameKey(who);
-      var at = -1;
-      data.staff.forEach(function (n, i) { if (at === -1 && nameKey(n) === key) at = i; });
-      if (at === -1) data.staff.push(who); else data.staff[at] = who;
+    var same = function (p) { return p.id === sent.person.id; };
+    data[sent.kind] = data[sent.kind].filter(function (p) { return !same(p); });
+    if (sent.kind === 'interview' && sent.result === '保留' && !data.hold.some(same)) {
+      var held = {};
+      Object.keys(sent.person).forEach(function (k) { held[k] = sent.person[k]; });
+      held.by = data.label;
+      held.at = '';
+      data.hold.push(held);
     }
-    var facility = sent.person.facility;
-    if (facility) {
-      var names = recentFor(facility).filter(function (n) { return n !== who; });
-      names.unshift(who);
-      var hit = false;
-      data.recent = data.recent.map(function (pair) {
-        if (pair && pair[0] === facility) { hit = true; return [facility, names]; }
-        return pair;
-      });
-      if (!hit) data.recent.push([facility, names]);
-    }
+    if (joinOpen && data.all && !data.join.some(same)) data.join.push(sent.person);
+  }
+
+  // 最初の画面へ戻る。送信がうまくいかなかったあとは、手元の一覧が古いおそれがあるので取り直す
+  // （どの戻り方でも、ここを通す）
+  function goKind() {
+    sel = {};
+    if (needReload || !data) refresh(); else showKind();
   }
 
   function showKind() {
     clear('kind');
     header('', 'どちらを|入力しますか？');
-    ['interview', 'join'].forEach(function (kind) {
-      var b = button(KIND_LABEL[kind], data ? '未入力 ' + data[kind].length + '人' : '読み込んでいます…', function () {
+    // 一覧が届くまでは、面接結果のボタンだけを「読み込んでいます…」で出しておく
+    (data ? kindsShown() : ['interview']).forEach(function (kind) {
+      var sub = data ? KIND_COUNT[kind] + ' ' + data[kind].length + '人' : '読み込んでいます…';
+      var b = button(KIND_LABEL[kind], sub, function () {
         if (!data) return;
         sel = { kind: kind };
         showPerson();
@@ -316,6 +310,7 @@
       app.appendChild(el('p', 'err', '同じIDの行が重なっているため、一覧に出していない行が ' +
         data.duplicated + ' 行あります。スプレッドシートを確かめてください。'));
     }
+    if (data.label) app.appendChild(el('p', 'note', '「' + data.label + '」の合言葉で入っています。'));
     var again = el('button', 'back', '一覧を読み直す');
     again.type = 'button';
     again.addEventListener('click', refresh);
@@ -326,16 +321,17 @@
 
   function showPerson() {
     clear();
-    header('1 / 3', 'どの人の|' + KIND_LABEL[sel.kind] + 'を|入力しますか？', showKind);
+    header('1 / 2', KIND_ASK[sel.kind], goKind);
     var list = data[sel.kind];
     if (!list.length) {
-      app.appendChild(el('p', 'note', sel.kind === 'join'
-        ? '入社結果が未入力の人はいません。（内定の人だけがここに出ます）'
-        : '面接結果が未入力の人はいません。'));
+      app.appendChild(el('p', 'note', KIND_EMPTY[sel.kind]));
       return;
     }
     list.forEach(function (p) {
-      app.appendChild(button(p.name || '（名前なし）', personSub(p), function () {
+      var sub = personSub(p);
+      // 全体の合言葉では、だれが保留にしたかも出す
+      if (sel.kind === 'hold' && data.all && p.by) sub += (sub ? '　' : '') + '（' + p.by + 'が保留）';
+      app.appendChild(button(p.name || '（名前なし）', sub, function () {
         sel.person = p;
         showResult();
       }));
@@ -344,76 +340,30 @@
 
   function showResult() {
     clear();
-    header('2 / 3', 'どうでしたか？', showPerson);
+    header('2 / 2', 'どうでしたか？', showPerson);
     app.appendChild(el('p', 'note', sel.person.name + ' さん'));
     RESULTS[sel.kind].forEach(function (r) {
-      app.appendChild(button(r, '', function () {
+      app.appendChild(button(r, (sel.kind === 'interview' && r === '保留') ? 'あとで、内定・不採用を決める' : '', function () {
         sel.result = r;
-        showWho();
+        showConfirm();
       }, 'center'));
     });
   }
 
-  function showWho() {
+  // stale が true（送信がうまくいかなかった）なら、一覧を取り直すまで needReload を立てたままにする
+  function showConfirm(message, stale) {
+    if (stale) needReload = true;
     clear();
-    header('3 / 3', 'いま入力している|あなたのお名前は？', showResult);
-    // 並び順：前回この端末でえらんだ名前 → この施設で最近入力した人 → 残り
-    var last = findStaff(load(WHO_KEY) || ' ');
-    var recent = recentFor(sel.person.facility).filter(function (n) { return data.staff.indexOf(n) !== -1; });
-    var names = [];
-    var push = function (n) { if (n && names.indexOf(n) === -1) names.push(n); };
-    push(last);
-    recent.forEach(push);
-    data.staff.forEach(push);
-    names.forEach(function (name) {
-      var sub = name === last ? 'この端末で前回選んだ名前' : (recent.indexOf(name) !== -1 ? 'この施設で最近入力した人' : '');
-      app.appendChild(button(name, sub, function () {
-        sel.who = name;
-        sel.isNew = false;
-        showConfirm();
-      }));
-    });
-    app.appendChild(button('一覧にない', '名前を入力する', function () { showNewWho(''); }));
-  }
-
-  function showNewWho(message) {
-    clear();
-    header('3 / 3', 'あなたのお名前を|入力してください', showWho);
-    if (message) app.appendChild(el('p', 'err', message));
-    var input = el('input', 'field');
-    input.type = 'text';
-    input.maxLength = WHO_MAX;
-    input.autocomplete = 'off';
-    input.placeholder = '例：山田 花子';
-    app.appendChild(input);
-    app.appendChild(el('p', 'note', '次からは一覧で選べます。'));
-    var go = function () {
-      if (/[\u0000-\u001f\u007f]/.test(input.value)) { showNewWho('使えない文字が入っています。'); return; }
-      var v = input.value.replace(/[\s\u3000]+/g, ' ').trim();
-      if (!v) return;
-      if (v.length > WHO_MAX) { showNewWho(WHO_MAX + '文字までで入力してください。'); return; }
-      if (/^[=+\-@']/.test(v)) { showNewWho('記号で始まる名前は使えません。'); return; }
-      var same = findStaff(v);
-      sel.who = same || v;
-      sel.isNew = !same;
-      showConfirm();
-    };
-    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') go(); });
-    app.appendChild(button('すすむ', '', go, 'primary'));
-    input.focus();
-  }
-
-  function showConfirm(message) {
-    clear();
-    header('', 'この内容で|送信しますか？', showWho);
+    header('', 'この内容で|送信しますか？', showResult);
     if (message) app.appendChild(el('p', 'err', message));
     var card = el('div', 'card');
     [
       ['入力するもの', KIND_LABEL[sel.kind]],
       ['対象の人', sel.person.name + ' さん'],
-      ['応募施設・職種・回答日時', personSub(sel.person) || '（なし）'],
-      ['結果', sel.result],
-      ['入力した人', sel.who + (sel.isNew ? '（入力者の一覧に登録します）' : '')]
+      ['応募施設', sel.person.facility || '（なし）'],
+      ['職種', sel.person.job || '（なし）'],
+      ['回答日時', sel.person.sent || '（なし）'],
+      ['結果', sel.result]
     ].forEach(function (kv) {
       var row = el('div', 'row');
       row.appendChild(el('div', 'k', kv[0]));
@@ -421,29 +371,28 @@
       card.appendChild(row);
     });
     app.appendChild(card);
+    if (data && data.label) app.appendChild(chunks('p', 'note', '入力した人として、|「' + data.label + '」と|記録されます。'));
     var send = button('送信', '', function () {
       // 送信中はほかのボタンも止め、送った内容を控えておく（返事を待つあいだに選び直されないように）
-      var sent = { kind: sel.kind, person: sel.person, result: sel.result, who: sel.who, isNew: !!sel.isNew };
+      var sent = { kind: sel.kind, person: sel.person, result: sel.result };
       Array.prototype.forEach.call(app.querySelectorAll('button'), function (b) { b.disabled = true; });
       send.textContent = '送信しています…';
-      call('submitResult', [pass, sent.kind, sent.person.id, sent.result, sent.who, sent.isNew]).then(function (res) {
+      call('submitResult', [pass, sent.kind, sent.person.id, sent.result]).then(function (res) {
         if (res && res.ok) {
-          var who = (typeof res.who === 'string' && res.who) ? res.who : sent.who;
-          save(WHO_KEY, who);
-          applySent(sent, who, res.joinOpen === true);
+          applySent(sent, res.joinOpen === true);
           showDone(sent);
           return;
         }
         if (res && res.reason === 'done') { showAlready(res.message); return; }
         if (res && (res.reason === 'pass' || res.reason === 'locked' || res.reason === 'nopass')) { handleNg(res); return; }
         if (res && res.reason === 'busy') { showConfirm('混み合っています。少し待って、もう一度送信してください。'); return; }
-        showConfirm((res && res.message) || '送信できませんでした。もう一度ためしてください。');
+        showConfirm((res && res.message) || '送信できませんでした。もう一度ためしてください。', true);
       }).catch(function (e) {
-        showConfirm('送信できたか確かめられませんでした。「はじめにもどる」で一覧を見て、この人が残っていればもう一度入力してください。');
+        showConfirm('送信できたか確かめられませんでした。「はじめにもどる」で一覧を見て、この人が残っていればもう一度入力してください。', true);
       });
     }, 'primary');
     app.appendChild(send);
-    app.appendChild(button('はじめにもどる', '', refresh, 'center'));
+    app.appendChild(button('はじめにもどる', '', goKind, 'center'));
   }
 
   function showDone(sent) {
@@ -454,9 +403,12 @@
     h.className = 'center';
     app.appendChild(el('p', 'note center',
       sent.person.name + ' さん：' + KIND_LABEL[sent.kind] + '「' + sent.result + '」'));
+    if (sent.result === '保留') {
+      app.appendChild(chunks('p', 'note center', '結果が決まったら、|「保留の確定」から|入力してください。'));
+    }
     app.appendChild(chunks('p', 'note center', 'まちがえたときは、|カルチャライズへ|ご連絡ください。'));
     // 一覧は手元で直してあるので、取り直さずにすぐ戻る
-    app.appendChild(button('続けて入力する', '', function () { sel = {}; if (data) showKind(); else refresh(); }, 'primary'));
+    app.appendChild(button('続けて入力する', '', goKind, 'primary'));
   }
 
   function showAlready(message) {
