@@ -48,7 +48,7 @@
   .row .v { font-size: 20px; font-weight: 600; }
   .note { color: #616e7c; font-size: 16px; margin: 0 0 16px; }
   .err { background: #fdecea; color: #a12a1f; border-radius: 12px; padding: 12px 14px; margin: 0 0 16px; font-size: 16px; }
-  input[type=password] {
+  input.field {
     width: 100%; font-size: 22px; padding: 14px; border: 2px solid #d5dae0; border-radius: 16px;
     margin-bottom: 14px; font-family: inherit;
   }
@@ -72,6 +72,11 @@
   var data = null;
   var sel = {};
   var pass = load(PASS_KEY);
+  var screen = '';      // いま出している画面（読み込みが終わったときに、出し直すかを決める）
+  var loadedAt = 0;     // 一覧を最後に受け取った時刻
+  var loadSeq = 0;      // 読み込みの通し番号（古い返事を使わないため）
+  var STALE_MS = 5 * 60 * 1000;
+  var WHO_MAX = 20;
 
   // ---- 端末への控え（使えない端末では、その場かぎりで動く） ----
   function load(key) {
@@ -131,7 +136,8 @@
     if (text !== undefined && text !== null) e.textContent = text;
     return e;
   }
-  function clear() {
+  function clear(name) {
+    screen = name || '';
     while (app.firstChild) app.removeChild(app.firstChild);
     window.scrollTo(0, 0);
   }
@@ -162,7 +168,7 @@
     var b = el('button', 'back', 'この端末から合言葉を消す');
     b.type = 'button';
     b.addEventListener('click', function () {
-      pass = ''; save(PASS_KEY, ''); data = null;
+      pass = ''; save(PASS_KEY, ''); data = null; loadSeq += 1;
       showPass('');
     });
     return b;
@@ -186,7 +192,7 @@
     clear();
     header('', '合言葉を入れてください');
     if (message) app.appendChild(el('p', 'err', message));
-    var input = el('input');
+    var input = el('input', 'field');
     input.type = 'password';
     input.autocomplete = 'off';
     app.appendChild(input);
@@ -215,34 +221,95 @@
     }
   }
 
+  // 名前を比べるときの形（空白のちがいを無視する）
+  function nameKey(name) { return String(name).replace(/[\s\u3000]+/g, ''); }
+  function findStaff(who) {
+    var key = nameKey(who);
+    for (var i = 0; i < data.staff.length; i++) {
+      if (data.staff[i] === who || nameKey(data.staff[i]) === key) return data.staff[i];
+    }
+    return '';
+  }
+  function recentFor(facility) {
+    var list = data.recent || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i][0] === facility && Array.isArray(list[i][1])) return list[i][1];
+    }
+    return [];
+  }
+
+  // 一覧を取りにいく。待つあいだも「どちらを入力しますか？」を先に出しておく
   function refresh() {
-    showLoading();
+    var seq = ++loadSeq;
+    data = null;
+    sel = {};
+    showKind();
     call('getData', [pass]).then(function (res) {
+      if (seq !== loadSeq) return;
       if (!res || !res.ok) { handleNg(res || {}); return; }
       save(PASS_KEY, pass);
+      if (!Array.isArray(res.interview)) res.interview = [];
+      if (!Array.isArray(res.join)) res.join = [];
+      if (!Array.isArray(res.staff)) res.staff = [];
+      if (!Array.isArray(res.recent)) res.recent = [];
       data = res;
-      sel = {};
-      showKind();
+      loadedAt = Date.now();
+      if (screen === 'kind') showKind();
     }).catch(function (e) {
+      if (seq !== loadSeq) return;
       showMessage('うまくいきませんでした', (e && e.message && /[ぁ-ん]/.test(e.message)) ? e.message : '通信できませんでした。電波のよい所で、もう一度ためしてください。');
     });
   }
 
+  // 送信できた分を、手元の一覧にも反映する（一覧を取り直す待ち時間をなくすため）
+  // who は受け口が実際に書いた名前。joinOpen は、その人が入社結果の入力対象になったか（受け口の判定）
+  function applySent(sent, who, joinOpen) {
+    if (!data) return;
+    data[sent.kind] = data[sent.kind].filter(function (p) { return p.id !== sent.person.id; });
+    if (joinOpen && !data.join.some(function (p) { return p.id === sent.person.id; })) data.join.push(sent.person);
+    // 入力者の一覧を、受け口が書いた名前に合わせる（空白だけがちがう古い表記は置きかえる）
+    if (data.staff.indexOf(who) === -1) {
+      var key = nameKey(who);
+      var at = -1;
+      data.staff.forEach(function (n, i) { if (at === -1 && nameKey(n) === key) at = i; });
+      if (at === -1) data.staff.push(who); else data.staff[at] = who;
+    }
+    var facility = sent.person.facility;
+    if (facility) {
+      var names = recentFor(facility).filter(function (n) { return n !== who; });
+      names.unshift(who);
+      var hit = false;
+      data.recent = data.recent.map(function (pair) {
+        if (pair && pair[0] === facility) { hit = true; return [facility, names]; }
+        return pair;
+      });
+      if (!hit) data.recent.push([facility, names]);
+    }
+  }
+
   function showKind() {
-    clear();
+    clear('kind');
     header('', 'どちらを入力しますか？');
     ['interview', 'join'].forEach(function (kind) {
-      var n = data[kind].length;
-      app.appendChild(button(KIND_LABEL[kind], '未入力 ' + n + '人', function () {
+      var b = button(KIND_LABEL[kind], data ? '未入力 ' + data[kind].length + '人' : '読み込んでいます…', function () {
+        if (!data) return;
         sel = { kind: kind };
         showPerson();
-      }));
+      });
+      if (!data) b.disabled = true;
+      app.appendChild(b);
     });
+    if (!data) return;
     if (data.notice) app.appendChild(el('p', 'err', String(data.notice)));
     if (data.duplicated) {
       app.appendChild(el('p', 'err', '同じIDの行が重なっているため、一覧に出していない行が ' +
         data.duplicated + ' 行あります。スプレッドシートを確かめてください。'));
     }
+    var again = el('button', 'back', '一覧を読み直す');
+    again.type = 'button';
+    again.addEventListener('click', refresh);
+    app.appendChild(again);
+    app.appendChild(el('div'));
     app.appendChild(forgetButton());
   }
 
@@ -278,21 +345,51 @@
 
   function showWho() {
     clear();
-    header('3 / 3', 'あなたはどなたですか？', showResult);
-    var names = data.staff.slice();
-    if (!names.length) {
-      app.appendChild(el('p', 'note', '入力者の一覧がまだ登録されていません。'));
-      return;
-    }
-    var last = load(WHO_KEY);
-    var at = names.indexOf(last);
-    if (at > 0) { names.splice(at, 1); names.unshift(last); }
+    header('3 / 3', 'いま入力しているあなたのお名前は？', showResult);
+    // 並び順：前回この端末でえらんだ名前 → この施設で最近入力した人 → 残り
+    var last = findStaff(load(WHO_KEY) || ' ');
+    var recent = recentFor(sel.person.facility).filter(function (n) { return data.staff.indexOf(n) !== -1; });
+    var names = [];
+    var push = function (n) { if (n && names.indexOf(n) === -1) names.push(n); };
+    push(last);
+    recent.forEach(push);
+    data.staff.forEach(push);
     names.forEach(function (name) {
-      app.appendChild(button(name, name === last ? '前回えらんだ名前' : '', function () {
+      var sub = name === last ? '前回えらんだ名前' : (recent.indexOf(name) !== -1 ? 'この施設で最近入力した人' : '');
+      app.appendChild(button(name, sub, function () {
         sel.who = name;
+        sel.isNew = false;
         showConfirm();
       }));
     });
+    app.appendChild(button('一覧にない', '名前を入力する', function () { showNewWho(''); }));
+  }
+
+  function showNewWho(message) {
+    clear();
+    header('3 / 3', 'あなたのお名前を入力してください', showWho);
+    if (message) app.appendChild(el('p', 'err', message));
+    var input = el('input', 'field');
+    input.type = 'text';
+    input.maxLength = WHO_MAX;
+    input.autocomplete = 'off';
+    input.placeholder = '例：山田 花子';
+    app.appendChild(input);
+    app.appendChild(el('p', 'note', 'つぎからは、一覧からえらべるようになります。'));
+    var go = function () {
+      if (/[\u0000-\u001f\u007f]/.test(input.value)) { showNewWho('使えない文字が入っています。'); return; }
+      var v = input.value.replace(/[\s\u3000]+/g, ' ').trim();
+      if (!v) return;
+      if (v.length > WHO_MAX) { showNewWho(WHO_MAX + '文字までで入力してください。'); return; }
+      if (/^[=+\-@']/.test(v)) { showNewWho('記号で始まる名前は使えません。'); return; }
+      var same = findStaff(v);
+      sel.who = same || v;
+      sel.isNew = !same;
+      showConfirm();
+    };
+    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') go(); });
+    app.appendChild(button('すすむ', '', go, 'primary'));
+    input.focus();
   }
 
   function showConfirm(message) {
@@ -305,7 +402,7 @@
       ['対象の人', sel.person.name + ' さん'],
       ['応募施設・職種・回答日時', personSub(sel.person) || '（なし）'],
       ['結果', sel.result],
-      ['入力した人', sel.who]
+      ['入力した人', sel.who + (sel.isNew ? '（入力者の一覧に登録します）' : '')]
     ].forEach(function (kv) {
       var row = el('div', 'row');
       row.appendChild(el('div', 'k', kv[0]));
@@ -315,11 +412,17 @@
     app.appendChild(card);
     var send = button('送信', '', function () {
       // 送信中はほかのボタンも止め、送った内容を控えておく（返事を待つあいだに選び直されないように）
-      var sent = { kind: sel.kind, person: sel.person, result: sel.result, who: sel.who };
+      var sent = { kind: sel.kind, person: sel.person, result: sel.result, who: sel.who, isNew: !!sel.isNew };
       Array.prototype.forEach.call(app.querySelectorAll('button'), function (b) { b.disabled = true; });
       send.textContent = '送信しています…';
-      call('submitResult', [pass, sent.kind, sent.person.id, sent.result, sent.who]).then(function (res) {
-        if (res && res.ok) { save(WHO_KEY, sent.who); showDone(sent); return; }
+      call('submitResult', [pass, sent.kind, sent.person.id, sent.result, sent.who, sent.isNew]).then(function (res) {
+        if (res && res.ok) {
+          var who = (typeof res.who === 'string' && res.who) ? res.who : sent.who;
+          save(WHO_KEY, who);
+          applySent(sent, who, res.joinOpen === true);
+          showDone(sent);
+          return;
+        }
         if (res && res.reason === 'done') { showAlready(res.message); return; }
         if (res && (res.reason === 'pass' || res.reason === 'locked' || res.reason === 'nopass')) { handleNg(res); return; }
         if (res && res.reason === 'busy') { showConfirm('混み合っています。少し待って、もう一度送信してください。'); return; }
@@ -340,7 +443,8 @@
     h.className = 'center';
     app.appendChild(el('p', 'note center',
       sent.person.name + ' さん：' + KIND_LABEL[sent.kind] + '「' + sent.result + '」'));
-    app.appendChild(button('続けて入力する', '', refresh, 'primary'));
+    // 一覧は手元で直してあるので、取り直さずにすぐ戻る
+    app.appendChild(button('続けて入力する', '', function () { sel = {}; if (data) showKind(); else refresh(); }, 'primary'));
   }
 
   function showAlready(message) {
@@ -353,6 +457,11 @@
   function start() {
     if (pass) refresh(); else showPass('');
   }
+
+  // しばらく閉じていて戻ってきたとき、最初の画面にいれば一覧を取り直す
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && screen === 'kind' && data && Date.now() - loadedAt > STALE_MS) refresh();
+  });
 
   start();
 })();
