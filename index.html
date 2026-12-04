@@ -16,6 +16,7 @@
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; padding: 0; }
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", sans-serif;
     background: #f4f5f7; color: #1f2933; font-size: 18px; line-height: 1.5;
@@ -30,6 +31,8 @@
   }
   .step { color: #7b8794; font-size: 14px; margin: 4px 0 0; }
   h1 { font-size: 23px; margin: 6px 0 18px; line-height: 1.4; }
+  /* 見出しや案内は、ふつうは意味の切れ目で折り返す（切れ目ごとのかたまり）。文字を大きく拡大した端末では、はみ出さないよう、かたまりの中でも折り返す */
+  .chunk { display: inline-block; }
   .btn {
     display: block; width: 100%; min-height: 68px; margin: 0 0 12px; padding: 12px 18px;
     background: #fff; color: #1f2933; border: 2px solid #d5dae0; border-radius: 16px;
@@ -156,7 +159,15 @@
       app.appendChild(back);
     }
     if (step) app.appendChild(el('p', 'step', step));
-    app.appendChild(el('h1', '', title));
+    app.appendChild(chunks('h1', '', title));
+  }
+  // 文の中の「|」を、改行してよい切れ目として扱う。画面が狭いときは、まず切れ目で折り返す（決まった文言にだけ使う。氏名などのデータには使わない）
+  function chunks(tag, cls, text) {
+    var e = el(tag, cls);
+    String(text).split('|').forEach(function (part) {
+      if (part) e.appendChild(el('span', 'chunk', part));
+    });
+    return e;
   }
   function personSub(p) {
     var s = [p.facility, p.job].filter(function (x) { return x; }).join('・');
@@ -190,7 +201,7 @@
 
   function showPass(message) {
     clear();
-    header('', '合言葉を入れてください');
+    header('', '合言葉を|入れてください');
     if (message) app.appendChild(el('p', 'err', message));
     var input = el('input', 'field');
     input.type = 'password';
@@ -289,7 +300,7 @@
 
   function showKind() {
     clear('kind');
-    header('', 'どちらを入力しますか？');
+    header('', 'どちらを|入力しますか？');
     ['interview', 'join'].forEach(function (kind) {
       var b = button(KIND_LABEL[kind], data ? '未入力 ' + data[kind].length + '人' : '読み込んでいます…', function () {
         if (!data) return;
@@ -315,7 +326,7 @@
 
   function showPerson() {
     clear();
-    header('1 / 3', 'どの人の' + KIND_LABEL[sel.kind] + 'を入力しますか？', showKind);
+    header('1 / 3', 'どの人の|' + KIND_LABEL[sel.kind] + 'を|入力しますか？', showKind);
     var list = data[sel.kind];
     if (!list.length) {
       app.appendChild(el('p', 'note', sel.kind === 'join'
@@ -345,7 +356,7 @@
 
   function showWho() {
     clear();
-    header('3 / 3', 'いま入力しているあなたのお名前は？', showResult);
+    header('3 / 3', 'いま入力している|あなたのお名前は？', showResult);
     // 並び順：前回この端末でえらんだ名前 → この施設で最近入力した人 → 残り
     var last = findStaff(load(WHO_KEY) || ' ');
     var recent = recentFor(sel.person.facility).filter(function (n) { return data.staff.indexOf(n) !== -1; });
@@ -355,7 +366,7 @@
     recent.forEach(push);
     data.staff.forEach(push);
     names.forEach(function (name) {
-      var sub = name === last ? '前回えらんだ名前' : (recent.indexOf(name) !== -1 ? 'この施設で最近入力した人' : '');
+      var sub = name === last ? 'この端末で前回選んだ名前' : (recent.indexOf(name) !== -1 ? 'この施設で最近入力した人' : '');
       app.appendChild(button(name, sub, function () {
         sel.who = name;
         sel.isNew = false;
@@ -367,7 +378,7 @@
 
   function showNewWho(message) {
     clear();
-    header('3 / 3', 'あなたのお名前を入力してください', showWho);
+    header('3 / 3', 'あなたのお名前を|入力してください', showWho);
     if (message) app.appendChild(el('p', 'err', message));
     var input = el('input', 'field');
     input.type = 'text';
@@ -375,7 +386,7 @@
     input.autocomplete = 'off';
     input.placeholder = '例：山田 花子';
     app.appendChild(input);
-    app.appendChild(el('p', 'note', 'つぎからは、一覧からえらべるようになります。'));
+    app.appendChild(el('p', 'note', '次からは一覧で選べます。'));
     var go = function () {
       if (/[\u0000-\u001f\u007f]/.test(input.value)) { showNewWho('使えない文字が入っています。'); return; }
       var v = input.value.replace(/[\s\u3000]+/g, ' ').trim();
@@ -394,7 +405,7 @@
 
   function showConfirm(message) {
     clear();
-    header('', 'この内容で送信しますか？', showWho);
+    header('', 'この内容で|送信しますか？', showWho);
     if (message) app.appendChild(el('p', 'err', message));
     var card = el('div', 'card');
     [
@@ -443,13 +454,14 @@
     h.className = 'center';
     app.appendChild(el('p', 'note center',
       sent.person.name + ' さん：' + KIND_LABEL[sent.kind] + '「' + sent.result + '」'));
+    app.appendChild(chunks('p', 'note center', 'まちがえたときは、|カルチャライズへ|ご連絡ください。'));
     // 一覧は手元で直してあるので、取り直さずにすぐ戻る
     app.appendChild(button('続けて入力する', '', function () { sel = {}; if (data) showKind(); else refresh(); }, 'primary'));
   }
 
   function showAlready(message) {
     clear();
-    header('', 'すでに入力されています');
+    header('', 'すでに|入力されています');
     app.appendChild(el('p', 'note', message || 'ほかの人が先に入力したようです。'));
     app.appendChild(button('はじめにもどる', '', refresh, 'primary'));
   }
